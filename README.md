@@ -16,6 +16,13 @@
 
 Пока процесс запущен, бот отвечает на сообщения. Игры, пожелания и результаты сохраняются в SQLite рядом со скриптом, поэтому после перезапуска их можно открыть через `/games`.
 
+## Хостинг из GitHub на Bothost
+
+1. Создайте на Bothost бота для **Telegram**. В поле **Bot Token** введите токен от @BotFather. Укажите Git URL `https://github.com/lyfro09/secret-santa-bot.git` и ветку `main`. [Руководство по созданию бота](https://bothost.ru/docs/getting-started)
+2. Выберите **Dockerfile** в списке стеков или включите **Использовать собственный Dockerfile** в дополнительных настройках. Бот получает обновления через long polling. Поля домена, вебхука и внутреннего порта можно оставить пустыми. [Настройка Dockerfile](https://bothost.ru/docs/custom-dockerfile)
+3. В разделе **Переменные окружения** добавьте `SANTA_ADMIN_ID` и `SANTA_ADMIN_COMMAND`, чтобы включить приватное меню рассылки. Bothost передаёт токен из формы создания и путь `DATA_DIR=/app/data` автоматически. В этой папке бот сохраняет игры и очередь рассылки между перезапусками. [Переменные Bothost](https://bothost.ru/docs/environment-variables) · [Хранение базы](https://bothost.ru/docs/database-storage)
+4. Запустите деплой. После запуска отправьте боту `/start` и откройте меню команд.
+
 ## Хостинг из GitHub на Railway
 
 1. Создайте проект Railway из GitHub-репозитория и выберите ветку `main`. Railway соберёт образ по `Dockerfile`. [Подключение репозитория](https://docs.railway.com/services#deploying-from-a-github-repo)

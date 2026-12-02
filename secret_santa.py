@@ -628,7 +628,7 @@ def main():
             file=sys.stderr,
         )
         return 1
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip() or os.environ.get("BOT_TOKEN", "").strip()
     if not token and sys.stdin.isatty():
         token = getpass.getpass("Токен от BotFather: ").strip()
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
@@ -637,7 +637,11 @@ def main():
     telegram = Telegram(token)
     telegram_bot = telegram.call("getMe")
     username = telegram_bot["username"]
-    configured_directory = os.environ.get("SANTA_DATA_DIR") or os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")
+    configured_directory = (
+        os.environ.get("SANTA_DATA_DIR")
+        or os.environ.get("DATA_DIR")
+        or os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")
+    )
     data_directory = Path(configured_directory) if configured_directory else Path(__file__).resolve().parent
     os.umask(0o077)
     data_directory.mkdir(parents=True, exist_ok=True)

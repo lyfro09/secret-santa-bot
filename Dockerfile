@@ -1,7 +1,7 @@
 FROM python:3.13-slim
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-WORKDIR /app
+WORKDIR /opt/secret-santa
 COPY secret_santa.py .
 
-CMD ["python", "secret_santa.py"]
+CMD ["python", "/opt/secret-santa/secret_santa.py"]

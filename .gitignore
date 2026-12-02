@@ -5,4 +5,5 @@ santa-*.sqlite3*
 .env.*
 !.env.example
 *.env
+/data/
 .DS_Store
