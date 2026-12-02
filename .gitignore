@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+santa-*.sqlite3*
+.env
+.DS_Store
