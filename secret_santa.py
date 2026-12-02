@@ -30,7 +30,6 @@ HELP = (
     "имя его получателя, пожелание и бюджет в личку.\n\n"
     "/games — открыть свои игры."
 )
-DEFAULT_ADMIN_COMMAND = "broadcast"
 RESERVED_COMMANDS = {item["command"] for item in COMMANDS} | {"start", "id"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS games (
@@ -62,6 +61,9 @@ CREATE TABLE IF NOT EXISTS bot_users (
 );
 INSERT OR IGNORE INTO bot_users SELECT owner FROM games;
 INSERT OR IGNORE INTO bot_users SELECT person FROM members;
+CREATE TABLE IF NOT EXISTS admin_menus (
+    chat_id INTEGER PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS broadcast (
     slot INTEGER PRIMARY KEY CHECK (slot = 1),
     code TEXT NOT NULL UNIQUE,
@@ -128,12 +130,13 @@ def display_name(user):
 
 
 class SecretSanta:
-    def __init__(self, telegram, username, db, admin_id=None, admin_command=DEFAULT_ADMIN_COMMAND):
+    def __init__(self, telegram, username, db, admin_id=None, admin_command=""):
         self.telegram = telegram
         self.username = username
         self.db = db
         self.admin_id = admin_id
-        self.admin_command = "/" + admin_command
+        self.admin_command = admin_command
+        self.admin_menu_ready = False
         self.broadcast_pause_until = 0
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys = ON")
@@ -158,6 +161,37 @@ class SecretSanta:
         if not self.db.execute("SELECT 1 FROM bot_users WHERE person = ?", (person,)).fetchone():
             with self.db:
                 self.db.execute("INSERT OR IGNORE INTO bot_users VALUES (?)", (person,))
+        if person == self.admin_id and not self.admin_menu_ready:
+            self.sync_admin_menu()
+
+    def sync_admin_menu(self):
+        for row in self.db.execute("SELECT chat_id FROM admin_menus").fetchall():
+            chat_id = row["chat_id"]
+            if chat_id == self.admin_id:
+                continue
+            try:
+                self.telegram.call("deleteMyCommands", scope={"type": "chat", "chat_id": chat_id})
+            except TelegramError as error:
+                print(error, file=sys.stderr)
+            else:
+                with self.db:
+                    self.db.execute("DELETE FROM admin_menus WHERE chat_id = ?", (chat_id,))
+
+        if self.admin_id is None or self.admin_menu_ready:
+            return
+        try:
+            self.telegram.call(
+                "setMyCommands",
+                scope={"type": "chat", "chat_id": self.admin_id},
+                commands=COMMANDS + [{"command": self.admin_command, "description": "Рассылка от имени бота"}],
+            )
+        except TelegramError as error:
+            if error.code not in (400, 403):
+                print(error, file=sys.stderr)
+            return
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO admin_menus VALUES (?)", (self.admin_id,))
+        self.admin_menu_ready = True
 
     def prompt(self, person, action, value, text):
         with self.db:
@@ -522,7 +556,7 @@ class SecretSanta:
             self.show_games(person)
         elif command == "/id":
             self.send(person, f"Твой Telegram ID — {person}")
-        elif command == self.admin_command and person == self.admin_id:
+        elif command == f"/{self.admin_command}" and person == self.admin_id:
             self.draft_broadcast(person, argument)
         elif command == "/cancel":
             self.send(person, "Ввод отменён. Твои игры доступны через /games.")
@@ -543,7 +577,8 @@ class SecretSanta:
                 self.handle_action(callback["from"], action, code)
             return
         message = update.get("message", {})
-        if message.get("chat", {}).get("type") == "private" and "from" in message:
+        chat = message.get("chat", {})
+        if chat.get("type") == "private" and "from" in message and chat["id"] == message["from"]["id"]:
             self.remember_user(message["from"]["id"])
             if "text" in message:
                 self.handle_message(message["from"], message["text"])
@@ -582,25 +617,35 @@ class SecretSanta:
 
 def main():
     admin = os.environ.get("SANTA_ADMIN_ID", "").strip()
-    admin_command = os.environ.get("SANTA_ADMIN_COMMAND", DEFAULT_ADMIN_COMMAND).strip().lower()
+    admin_command = os.environ.get("SANTA_ADMIN_COMMAND", "").strip().lower()
     if admin and (not re.fullmatch(r"[1-9][0-9]{0,15}", admin) or int(admin) >= 2**52):
         print("SANTA_ADMIN_ID должен содержать числовой Telegram ID.", file=sys.stderr)
         return 1
-    if not re.fullmatch(r"[a-z0-9_]{1,32}", admin_command) or admin_command in RESERVED_COMMANDS:
-        print("Назначь SANTA_ADMIN_COMMAND из 1–32 латинских букв, цифр или подчёркиваний. Имя должно быть свободно.", file=sys.stderr)
+    if admin and (not re.fullmatch(r"[a-z0-9_]{1,32}", admin_command) or admin_command in RESERVED_COMMANDS):
+        print(
+            "Укажи уникальное имя команды в SANTA_ADMIN_COMMAND без /, "
+            "допустимы 1–32 латинские буквы, цифры или подчёркивания.",
+            file=sys.stderr,
+        )
         return 1
-    token = (os.environ.get("TELEGRAM_BOT_TOKEN") or getpass.getpass("Токен от BotFather: ")).strip()
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token and sys.stdin.isatty():
+        token = getpass.getpass("Токен от BotFather: ").strip()
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
-        print("Нужен токен Telegram-бота, выданный командой /newbot в @BotFather.", file=sys.stderr)
+        print("Укажи в TELEGRAM_BOT_TOKEN токен бота, выданный командой /newbot в @BotFather.", file=sys.stderr)
         return 1
     telegram = Telegram(token)
     telegram_bot = telegram.call("getMe")
     username = telegram_bot["username"]
-    database = Path(__file__).resolve().with_name(f"santa-{telegram_bot['id']}.sqlite3")
-    telegram.call("setMyCommands", commands=COMMANDS)
+    configured_directory = os.environ.get("SANTA_DATA_DIR") or os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")
+    data_directory = Path(configured_directory) if configured_directory else Path(__file__).resolve().parent
     os.umask(0o077)
+    data_directory.mkdir(parents=True, exist_ok=True)
+    database = data_directory / f"santa-{telegram_bot['id']}.sqlite3"
+    telegram.call("setMyCommands", commands=COMMANDS)
     with closing(sqlite3.connect(database)) as db:
         santa = SecretSanta(telegram, username, db, int(admin) if admin else None, admin_command)
+        santa.sync_admin_menu()
         print(f"Бот запущен. Открой https://t.me/{username}\nДля остановки нажми Ctrl+C.", flush=True)
         santa.run()
     return 0
@@ -611,7 +656,7 @@ if __name__ == "__main__":
         sys.exit(main())
     except KeyboardInterrupt:
         print("\nБот остановлен.")
-    except (TelegramError, sqlite3.Error, EOFError) as error:
+    except (TelegramError, sqlite3.Error, EOFError, OSError) as error:
         print(error, file=sys.stderr)
         if isinstance(error, TelegramError) and error.code == 409:
             print("Закрой другой запущенный экземпляр этого бота или используй токен нового бота.", file=sys.stderr)
