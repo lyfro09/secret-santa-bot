@@ -477,6 +477,9 @@ class SecretSanta:
 
     def handle_action(self, user, action, code):
         person = user["id"]
+        if action == "broadcast_open":
+            self.draft_broadcast(person, "")
+            return
         if action in ("broadcast_send", "broadcast_cancel"):
             self.handle_broadcast_action(person, action, code)
             return
@@ -545,7 +548,10 @@ class SecretSanta:
         if command == "/start" and argument:
             self.join(user, argument)
         elif command in ("/start", "/help"):
-            self.send(person, HELP, [[button("Создать игру", "new")]])
+            rows = [[button("Создать игру", "new")]]
+            if person == self.admin_id:
+                rows.append([button("Рассылка от имени бота", "broadcast_open")])
+            self.send(person, HELP, rows)
         elif command == "/new":
             title = " ".join(argument.split()) or "Тайный Санта"
             if len(title) > 48:
@@ -615,18 +621,46 @@ class SecretSanta:
                     print(error, file=sys.stderr)
 
 
-def main():
+def load_admin_settings(data_directory):
     admin = os.environ.get("SANTA_ADMIN_ID", "").strip()
     admin_command = os.environ.get("SANTA_ADMIN_COMMAND", "").strip().lower()
+    if not (admin or admin_command):
+        config_path = data_directory / "santa-admin.json"
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            config = {}
+        except ValueError:
+            raise ValueError("Проверь формат файла santa-admin.json.") from None
+        if not isinstance(config, dict):
+            raise ValueError("Проверь формат файла santa-admin.json.")
+        admin = str(config.get("SANTA_ADMIN_ID", "")).strip()
+        admin_command = str(config.get("SANTA_ADMIN_COMMAND", "")).strip().lower()
+
     if admin and (not re.fullmatch(r"[1-9][0-9]{0,15}", admin) or int(admin) >= 2**52):
-        print("SANTA_ADMIN_ID должен содержать числовой Telegram ID.", file=sys.stderr)
-        return 1
-    if admin and (not re.fullmatch(r"[a-z0-9_]{1,32}", admin_command) or admin_command in RESERVED_COMMANDS):
-        print(
+        raise ValueError("SANTA_ADMIN_ID должен содержать числовой Telegram ID.")
+    if (admin or admin_command) and (
+        not admin or not re.fullmatch(r"[a-z0-9_]{1,32}", admin_command) or admin_command in RESERVED_COMMANDS
+    ):
+        raise ValueError(
+            "Для рассылки укажи SANTA_ADMIN_ID и SANTA_ADMIN_COMMAND. "
             "Укажи уникальное имя команды в SANTA_ADMIN_COMMAND без /, "
-            "допустимы 1–32 латинские буквы, цифры или подчёркивания.",
-            file=sys.stderr,
+            "допустимы 1–32 латинские буквы, цифры или подчёркивания."
         )
+    return int(admin) if admin else None, admin_command
+
+
+def main():
+    configured_directory = (
+        os.environ.get("SANTA_DATA_DIR")
+        or os.environ.get("DATA_DIR")
+        or os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")
+    )
+    data_directory = Path(configured_directory) if configured_directory else Path(__file__).resolve().parent
+    try:
+        admin, admin_command = load_admin_settings(data_directory)
+    except ValueError as error:
+        print(error, file=sys.stderr)
         return 1
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip() or os.environ.get("BOT_TOKEN", "").strip()
     if not token and sys.stdin.isatty():
@@ -637,20 +671,16 @@ def main():
     telegram = Telegram(token)
     telegram_bot = telegram.call("getMe")
     username = telegram_bot["username"]
-    configured_directory = (
-        os.environ.get("SANTA_DATA_DIR")
-        or os.environ.get("DATA_DIR")
-        or os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")
-    )
-    data_directory = Path(configured_directory) if configured_directory else Path(__file__).resolve().parent
     os.umask(0o077)
     data_directory.mkdir(parents=True, exist_ok=True)
     database = data_directory / f"santa-{telegram_bot['id']}.sqlite3"
     telegram.call("setMyCommands", commands=COMMANDS)
     with closing(sqlite3.connect(database)) as db:
-        santa = SecretSanta(telegram, username, db, int(admin) if admin else None, admin_command)
+        santa = SecretSanta(telegram, username, db, admin, admin_command)
         santa.sync_admin_menu()
         print(f"Бот запущен. Открой https://t.me/{username}\nДля остановки нажми Ctrl+C.", flush=True)
+        print(f"База данных: {database}", flush=True)
+        print("Админская рассылка включена." if admin else "Админская рассылка не настроена.", flush=True)
         santa.run()
     return 0
 
