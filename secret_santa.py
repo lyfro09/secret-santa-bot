@@ -750,8 +750,8 @@ def load_admin_settings(data_directory):
 def main():
     configured_directory = (
         os.environ.get("SANTA_DATA_DIR")
-        or os.environ.get("DATA_DIR")
         or os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")
+        or os.environ.get("DATA_DIR")
     )
     data_directory = Path(configured_directory) if configured_directory else Path(__file__).resolve().parent
     try:
