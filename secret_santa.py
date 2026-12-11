@@ -27,7 +27,8 @@ HELP = (
     "на один подарок и отправь друзьям ссылку из карточки игры.\n\n"
     "Участники вступают по ссылке и могут написать пожелание. Когда все "
     "соберутся, организатор запускает жеребьёвку. Бот отправляет каждому "
-    "имя его получателя, пожелание и бюджет в личку.\n\n"
+    "имя его получателя, пожелание и бюджет в личку. После жеребьёвки можно "
+    "один раз добавить или изменить своё пожелание.\n\n"
     "/games — открыть свои игры."
 )
 RESERVED_COMMANDS = {item["command"] for item in COMMANDS} | {"start", "id"}
@@ -56,6 +57,14 @@ CREATE TABLE IF NOT EXISTS pending_input (
     action TEXT NOT NULL,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS wish_updates (
+    game TEXT NOT NULL,
+    person INTEGER NOT NULL,
+    notify_at INTEGER,
+    PRIMARY KEY (game, person),
+    FOREIGN KEY (game, person) REFERENCES members(game, person) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS wish_updates_notify_at ON wish_updates(notify_at) WHERE notify_at IS NOT NULL;
 CREATE TABLE IF NOT EXISTS bot_users (
     person INTEGER PRIMARY KEY
 );
@@ -297,6 +306,11 @@ class SecretSanta:
             (code, user["id"], display_name(user)),
         )
 
+    def used_wish_update(self, code, person):
+        return self.db.execute(
+            "SELECT 1 FROM wish_updates WHERE game = ? AND person = ?", (code, person)
+        ).fetchone() is not None
+
     def show_game(self, person, game, notice=""):
         code = game["code"]
         counts = self.db.execute(
@@ -308,18 +322,24 @@ class SecretSanta:
         owner = game["owner"] == person
         text = f"🎁 {game['title']}\nБюджет на подарок — {game['budget']}\nУчастников — {count}"
         rows = []
+        if member:
+            wish = member["wish"] or "пока пусто"
+            text += f"\nТвоё пожелание — {wish}"
         if game["drawn"]:
             text += "\nЖеребьёвка завершена."
             if member:
                 rows.append([button("Мой получатель", "result", code)])
+                if self.used_wish_update(code, person):
+                    text += "\nТы уже использовал одну правку после жеребьёвки."
+                else:
+                    label = "Изменить пожелание" if member["wish"] else "Добавить пожелание"
+                    rows.append([button(label, "wish_update", code)])
             if owner:
                 text += f"\nРезультаты получили {delivered} из {count}."
                 if delivered < count:
                     rows.append([button("Повторить отправку", "retry", code)])
         else:
             if member:
-                wish = member["wish"] or "пока пусто"
-                text += f"\nТвоё пожелание — {wish}"
                 rows.append([button("Написать пожелание", "wish", code)])
                 rows.append([button("Выйти из игры", "leave", code)])
             elif owner:
@@ -376,8 +396,11 @@ class SecretSanta:
             if not text or len(text) > 60:
                 self.send(person, "Укажи бюджет в пределах 60 символов, например 1500 ₽.")
                 return
-        if action == "wish" and len(text) > 1000:
+        if action in ("wish", "wish_update") and len(text) > 1000:
             self.send(person, "Сократи пожелание до 1000 символов и отправь его ещё раз.")
+            return
+        if action == "wish_update":
+            self.save_wish_update(value, person, text)
             return
 
         if action == "create":
@@ -409,6 +432,70 @@ class SecretSanta:
             self.show_game(person, self.game(value), "Бюджет сохранён." if action == "budget" else "Пожелание сохранено.")
         else:
             self.send(person, "Изменение больше недоступно. Открой /games.")
+
+    def save_wish_update(self, code, person, wish):
+        if not wish or wish == "-":
+            self.send(person, "Напиши новое пожелание или отправь /cancel.")
+            return
+
+        with self.db:
+            self.clear_input(person)
+            game = self.game(code)
+            member = self.member(code, person)
+            if not game or not game["drawn"] or not member or self.used_wish_update(code, person):
+                notice = "Изменение больше недоступно. Открой /games."
+            elif member["wish"] == wish:
+                notice = "Пожелание совпадает с текущим. Правка ещё доступна."
+            else:
+                self.db.execute("UPDATE members SET wish = ? WHERE game = ? AND person = ?", (wish, code, person))
+                self.db.execute(
+                    "INSERT INTO wish_updates (game, person, notify_at) VALUES (?, ?, ?)",
+                    (code, person, int(time.time())),
+                )
+                notice = "Пожелание сохранено. Бот отправит его твоему Тайному Санте."
+
+        if game and member:
+            self.show_game(person, game, notice)
+        else:
+            self.send(person, notice)
+
+    def deliver_wish_updates(self):
+        updates = self.db.execute(
+            """SELECT u.game, u.person, games.title, target.name, target.wish, giver.person AS giver
+               FROM wish_updates u
+               JOIN games ON games.code = u.game
+               JOIN members target ON target.game = u.game AND target.person = u.person
+               JOIN members giver ON giver.game = u.game AND giver.recipient = u.person
+               WHERE u.notify_at <= ?
+               ORDER BY u.notify_at
+               LIMIT 10""",
+            (int(time.time()),),
+        ).fetchall()
+        for update in updates:
+            try:
+                self.send(
+                    update["giver"],
+                    f"🎁 {update['title']}\n\n"
+                    f"Новое пожелание от твоего получателя, {update['name']}\n{update['wish']}",
+                    private_result=True,
+                )
+            except TelegramError as error:
+                print(error, file=sys.stderr)
+                retry_at = int(time.time()) + (error.retry_after or (3600 if error.code in (400, 403) else 60))
+                with self.db:
+                    if error.code in (0, 429) or error.code >= 500:
+                        self.db.execute("UPDATE wish_updates SET notify_at = ? WHERE notify_at < ?", (retry_at, retry_at))
+                        return
+                    self.db.execute(
+                        "UPDATE wish_updates SET notify_at = ? WHERE game = ? AND person = ?",
+                        (retry_at, update["game"], update["person"]),
+                    )
+            else:
+                with self.db:
+                    self.db.execute(
+                        "UPDATE wish_updates SET notify_at = NULL WHERE game = ? AND person = ?",
+                        (update["game"], update["person"]),
+                    )
 
     def draw(self, code):
         self.db.execute("BEGIN IMMEDIATE")
@@ -504,6 +591,12 @@ class SecretSanta:
             self.show_game(person, game)
         elif action == "roster" and owner:
             self.show_roster(person, game)
+        elif action == "wish_update" and game["drawn"] and member and not self.used_wish_update(code, person):
+            self.prompt(
+                person, "wish_update", code,
+                "Напиши новое пожелание одним сообщением. После жеребьёвки его можно изменить один раз. "
+                "Бот отправит обновление только твоему Тайному Санте.",
+            )
         elif game["drawn"]:
             self.show_game(person, game)
         elif action == "join":
@@ -592,8 +685,12 @@ class SecretSanta:
     def run(self):
         offset = 0
         while True:
+            self.deliver_wish_updates()
             job = self.broadcast_job()
             polling_timeout = 1 if job and job["confirmed"] else 30
+            next_notice = self.db.execute("SELECT MIN(notify_at) FROM wish_updates").fetchone()[0]
+            if next_notice is not None:
+                polling_timeout = min(polling_timeout, max(1, next_notice - int(time.time())))
             try:
                 updates = self.telegram.call(
                     "getUpdates",
